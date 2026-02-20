@@ -21,11 +21,14 @@ const COLORS = {
   text: '#F2F2F2',
   primary: '#F26E50',
   accent: '#F24E29',
+  line: '#2E2E2E',
+  success: '#2BB673',
 };
 
 const STORAGE_KEYS = {
   profile: '@traingin/profile',
   planState: '@traingin/planState',
+  trainingMeta: '@traingin/trainingMeta',
 };
 
 const BODY_TYPES = [
@@ -111,6 +114,15 @@ const WORKOUT_LIBRARY = {
   },
 };
 
+const DEFAULT_TARGET_REPS = [8, 8, 8];
+
+function roundKg(value) {
+  if (!Number.isFinite(value)) {
+    return null;
+  }
+  return Math.round(value * 10) / 10;
+}
+
 function getTemplateForSplit(splitId) {
   const splitTemplates = {
     'upper-lower': ['upper', 'lower', 'rest', 'upper', 'lower', 'rest', 'rest'],
@@ -126,6 +138,8 @@ function getTemplateForSplit(splitId) {
     waterDone: false,
     foodDone: false,
     meals: [],
+    completed: false,
+    performance: [],
   }));
 }
 
@@ -151,9 +165,97 @@ function normalizePlanState(storedPlan, splitId) {
       trainingDone: toBoolean(found.trainingDone),
       waterDone: toBoolean(found.waterDone),
       foodDone: toBoolean(found.foodDone),
+      completed: toBoolean(found.completed),
       meals: Array.isArray(found.meals) ? found.meals : [],
+      performance: Array.isArray(found.performance) ? found.performance : [],
     };
   });
+}
+
+function normalizeTrainingMeta(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { nextWeekNumber: 1, weekHistory: [], exerciseProgress: {} };
+  }
+  return {
+    nextWeekNumber: Number(raw.nextWeekNumber) > 0 ? Number(raw.nextWeekNumber) : 1,
+    weekHistory: Array.isArray(raw.weekHistory) ? raw.weekHistory : [],
+    exerciseProgress: raw.exerciseProgress && typeof raw.exerciseProgress === 'object' ? raw.exerciseProgress : {},
+  };
+}
+
+function parseRepInput(value) {
+  return value
+    .split(/[-,\s]+/)
+    .map((item) => Number(item))
+    .filter((item) => Number.isFinite(item) && item >= 0);
+}
+
+function formatReps(reps) {
+  return reps.join('-');
+}
+
+function getProgressForExercise(exerciseProgress, exercise) {
+  const saved = exerciseProgress[exercise];
+  if (!saved) {
+    return {
+      targetReps: DEFAULT_TARGET_REPS,
+      suggestedWeight: null,
+      lastWeight: null,
+      lastResult: '',
+      lastNote: '',
+    };
+  }
+
+  return {
+    targetReps: Array.isArray(saved.targetReps) && saved.targetReps.length > 0 ? saved.targetReps : DEFAULT_TARGET_REPS,
+    suggestedWeight: Number.isFinite(saved.suggestedWeight) ? saved.suggestedWeight : null,
+    lastWeight: Number.isFinite(saved.lastWeight) ? saved.lastWeight : null,
+    lastResult: typeof saved.lastResult === 'string' ? saved.lastResult : '',
+    lastNote: typeof saved.lastNote === 'string' ? saved.lastNote : '',
+  };
+}
+
+function evaluateProgress(targetReps, achievedReps, weightKg) {
+  const target = targetReps.length > 0 ? targetReps : DEFAULT_TARGET_REPS;
+  const achieved = target.map((_, index) => Number(achievedReps[index]) || 0);
+  const success = target.every((goal, index) => achieved[index] >= goal);
+
+  if (success) {
+    return {
+      nextTarget: [...DEFAULT_TARGET_REPS],
+      nextWeight: Number.isFinite(weightKg) ? roundKg(weightKg + 2.5) : null,
+      note: 'Sterkt. Neste gang foreslas +2.5 kg.',
+    };
+  }
+
+  const firstFailIndex = target.findIndex((goal, index) => achieved[index] < goal);
+  if (firstFailIndex >= 0 && achieved[firstFailIndex] === target[firstFailIndex] - 1) {
+    const nextTarget = [...achieved];
+    for (let i = 0; i < firstFailIndex; i += 1) {
+      nextTarget[i] = target[i];
+    }
+    nextTarget[firstFailIndex] = target[firstFailIndex];
+    return {
+      nextTarget,
+      nextWeight: Number.isFinite(weightKg) ? roundKg(weightKg) : null,
+      note: `Nytt delmal: ${formatReps(nextTarget)} pa samme vekt.`,
+    };
+  }
+
+  if (Number.isFinite(weightKg)) {
+    const reduced = roundKg(Math.max(weightKg - 2.5, 0));
+    return {
+      nextTarget: [...target],
+      nextWeight: reduced,
+      note: `Hold repsmal ${formatReps(target)}. Vurder ${reduced} kg.`,
+    };
+  }
+
+  return {
+    nextTarget: [...target],
+    nextWeight: null,
+    note: `Hold repsmal ${formatReps(target)} til det sitter.`,
+  };
 }
 
 function InputField({ label, value, onChangeText, placeholder, keyboardType = 'default' }) {
@@ -172,9 +274,12 @@ function InputField({ label, value, onChangeText, placeholder, keyboardType = 'd
   );
 }
 
-function SelectCard({ label, selected, onPress, description }) {
+function SelectCard({ label, selected, onPress, description, compact = false }) {
   return (
-    <Pressable style={[styles.selectCard, selected ? styles.selectCardActive : null]} onPress={onPress}>
+    <Pressable
+      style={[styles.selectCard, compact ? styles.selectCardCompact : null, selected ? styles.selectCardActive : null]}
+      onPress={onPress}
+    >
       <Text style={styles.selectCardText}>{label}</Text>
       {description ? <Text style={styles.selectCardSubText}>{description}</Text> : null}
     </Pressable>
@@ -292,7 +397,7 @@ function OnboardingScreen({ onComplete }) {
           <Text style={styles.sectionTitle}>Hvordan ser du deg selv kroppsmessig?</Text>
           <View style={styles.chipWrap}>
             {BODY_TYPES.map((item) => (
-              <SelectCard key={item} label={item} selected={bodyType === item} onPress={() => setBodyType(item)} />
+              <SelectCard key={item} label={item} compact selected={bodyType === item} onPress={() => setBodyType(item)} />
             ))}
           </View>
 
@@ -307,7 +412,7 @@ function OnboardingScreen({ onComplete }) {
           <Text style={styles.sectionTitle}>Hva ønsker du å oppnå?</Text>
           <View style={styles.chipWrap}>
             {GOALS.map((item) => (
-              <SelectCard key={item} label={item} selected={goal === item} onPress={() => setGoal(item)} />
+              <SelectCard key={item} label={item} compact selected={goal === item} onPress={() => setGoal(item)} />
             ))}
           </View>
 
@@ -349,12 +454,36 @@ function OnboardingScreen({ onComplete }) {
   );
 }
 
-function Checkpoint({ label, checked, onToggle }) {
+function Checkpoint({ label, checked, onToggle, disabled }) {
   return (
-    <Pressable style={styles.checkpointRow} onPress={onToggle}>
+    <Pressable style={styles.checkpointRow} onPress={onToggle} disabled={disabled}>
       <Ionicons name={checked ? 'checkbox' : 'square-outline'} size={22} color={checked ? COLORS.primary : COLORS.muted} />
-      <Text style={styles.checkpointText}>{label}</Text>
+      <Text style={[styles.checkpointText, disabled ? styles.disabledText : null]}>{label}</Text>
     </Pressable>
+  );
+}
+
+function DayCheckpointIndicators({ day }) {
+  const indicators = [
+    { key: 'trainingDone', icon: 'barbell-outline' },
+    { key: 'foodDone', icon: 'restaurant-outline' },
+    { key: 'waterDone', icon: 'water-outline' },
+  ];
+
+  return (
+    <View style={styles.dayIndicatorWrap}>
+      {indicators.map((item) => {
+        const active = Boolean(day[item.key]);
+        return (
+          <View key={item.key} style={[styles.dayIndicator, active ? styles.dayIndicatorActive : null]}>
+            <Ionicons name={item.icon} size={11} color={active ? COLORS.bg : COLORS.muted} />
+          </View>
+        );
+      })}
+      <View style={[styles.dayIndicator, day.completed ? styles.dayIndicatorComplete : null]}>
+        <Ionicons name={day.completed ? 'checkmark' : 'time-outline'} size={11} color={day.completed ? COLORS.bg : COLORS.muted} />
+      </View>
+    </View>
   );
 }
 
@@ -412,75 +541,253 @@ function DayDetails({ day, onAddMeal }) {
   );
 }
 
-function PlanScreen({ profile, planState, setPlanState }) {
+function PlanScreen({
+  profile,
+  planState,
+  setPlanState,
+  exerciseProgress,
+  onCompleteDay,
+  weekNumber,
+}) {
   const [selectedDayId, setSelectedDayId] = useState('mon');
+  const [showSessionForm, setShowSessionForm] = useState(false);
+  const [exercise, setExercise] = useState('');
+  const [setCount, setSetCount] = useState(3);
+  const [repInput, setRepInput] = useState('8-8-8');
+  const [weightInput, setWeightInput] = useState('');
 
+  const focusDay = useMemo(() => planState.find((day) => !day.completed) || planState[0], [planState]);
   const selectedDay = useMemo(
-    () => planState.find((item) => item.id === selectedDayId) || planState[0],
-    [planState, selectedDayId],
+    () => planState.find((item) => item.id === selectedDayId) || focusDay,
+    [planState, selectedDayId, focusDay],
   );
+
+  useEffect(() => {
+    if (!selectedDay || selectedDay.completed) {
+      setSelectedDayId(focusDay?.id || 'mon');
+    }
+  }, [selectedDay, focusDay]);
+
+  useEffect(() => {
+    if (!selectedDay) {
+      return;
+    }
+    const workout = WORKOUT_LIBRARY[selectedDay.type] || WORKOUT_LIBRARY.rest;
+    setExercise(workout.exercises[0] || '');
+  }, [selectedDay?.id]);
+
+  useEffect(() => {
+    if (!exercise) {
+      return;
+    }
+    const progress = getProgressForExercise(exerciseProgress, exercise);
+    const target = progress.targetReps || DEFAULT_TARGET_REPS;
+    setSetCount(target.length);
+    setRepInput(formatReps(target));
+    if (Number.isFinite(progress.suggestedWeight)) {
+      setWeightInput(String(progress.suggestedWeight));
+    } else if (Number.isFinite(progress.lastWeight)) {
+      setWeightInput(String(progress.lastWeight));
+    } else {
+      setWeightInput('');
+    }
+  }, [exercise, exerciseProgress]);
 
   const updateDay = (dayId, updater) => {
     setPlanState((prev) => prev.map((day) => (day.id === dayId ? updater(day) : day)));
   };
 
+  const allChecked = Boolean(selectedDay?.trainingDone && selectedDay?.waterDone && selectedDay?.foodDone);
+  const isRestDay = selectedDay?.type === 'rest';
+
+  const handleSessionDone = () => {
+    if (!selectedDay || !exercise) {
+      Alert.alert('Mangler data', 'Velg en øvelse.');
+      return;
+    }
+
+    const reps = parseRepInput(repInput).slice(0, setCount);
+    if (reps.length !== setCount) {
+      Alert.alert('Mangler reps', `Legg inn ${setCount} sett med reps, for eksempel 8-8-8.`);
+      return;
+    }
+
+    const weight = Number(weightInput.replace(',', '.'));
+    onCompleteDay(selectedDay.id, {
+      dayLabel: selectedDay.label,
+      exercise,
+      sets: setCount,
+      reps,
+      weightKg: Number.isFinite(weight) ? roundKg(weight) : null,
+    });
+    setShowSessionForm(false);
+  };
+
+  const workout = WORKOUT_LIBRARY[selectedDay?.type] || WORKOUT_LIBRARY.rest;
+  const progressForExercise = !isRestDay && exercise ? getProgressForExercise(exerciseProgress, exercise) : null;
+  const repTarget = progressForExercise ? formatReps(progressForExercise.targetReps) : formatReps(DEFAULT_TARGET_REPS);
+
   return (
     <ScrollView style={styles.contentScreen} contentContainerStyle={styles.scrollContent}>
       <Text style={styles.title}>Plan</Text>
       <Text style={styles.subtitle}>
-        {profile.name} • Mål: {profile.goal}
+        {profile.name} • Mål: {profile.goal} • Week {weekNumber}
       </Text>
-
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>Dagens checkpoints</Text>
-        <Checkpoint
-          label="Trening"
-          checked={Boolean(selectedDay?.trainingDone)}
-          onToggle={() =>
-            updateDay(selectedDay.id, (day) => ({
-              ...day,
-              trainingDone: !Boolean(day.trainingDone),
-            }))
-          }
-        />
-        <Checkpoint
-          label="Vann"
-          checked={Boolean(selectedDay?.waterDone)}
-          onToggle={() =>
-            updateDay(selectedDay.id, (day) => ({
-              ...day,
-              waterDone: !Boolean(day.waterDone),
-            }))
-          }
-        />
-        <Checkpoint
-          label="Mat"
-          checked={Boolean(selectedDay?.foodDone)}
-          onToggle={() =>
-            updateDay(selectedDay.id, (day) => ({
-              ...day,
-              foodDone: !Boolean(day.foodDone),
-            }))
-          }
-        />
-      </View>
 
       <Text style={styles.sectionTitle}>Ukeoversikt</Text>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.daysRow}>
         {planState.map((item) => {
-          const workout = WORKOUT_LIBRARY[item.type] || WORKOUT_LIBRARY.rest;
+          const dayWorkout = WORKOUT_LIBRARY[item.type] || WORKOUT_LIBRARY.rest;
           return (
             <Pressable
               key={item.id}
-              style={[styles.dayCard, selectedDayId === item.id ? styles.dayCardActive : null]}
+              style={[
+                styles.dayCard,
+                selectedDay?.id === item.id ? styles.dayCardActive : null,
+                item.completed ? styles.dayCardCompleted : null,
+              ]}
               onPress={() => setSelectedDayId(item.id)}
             >
-              <Text style={styles.dayCardLabel}>{item.label}</Text>
-              <Text style={styles.dayCardType}>{workout.title}</Text>
+              <View style={styles.dayCardHeader}>
+                <View>
+                  <Text style={styles.dayCardLabel}>{item.label}</Text>
+                  <Text style={styles.dayCardType}>{dayWorkout.title}</Text>
+                </View>
+                <DayCheckpointIndicators day={item} />
+              </View>
             </Pressable>
           );
         })}
       </ScrollView>
+
+      {selectedDay ? (
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>Dagens Checkpoint</Text>
+          <Checkpoint
+            label="Trening"
+            checked={Boolean(selectedDay.trainingDone)}
+            disabled={selectedDay.completed}
+            onToggle={() =>
+              updateDay(selectedDay.id, (day) => ({
+                ...day,
+                trainingDone: !Boolean(day.trainingDone),
+              }))
+            }
+          />
+          <Checkpoint
+            label="Vann"
+            checked={Boolean(selectedDay.waterDone)}
+            disabled={selectedDay.completed}
+            onToggle={() =>
+              updateDay(selectedDay.id, (day) => ({
+                ...day,
+                waterDone: !Boolean(day.waterDone),
+              }))
+            }
+          />
+          <Checkpoint
+            label="Mat"
+            checked={Boolean(selectedDay.foodDone)}
+            disabled={selectedDay.completed}
+            onToggle={() =>
+              updateDay(selectedDay.id, (day) => ({
+                ...day,
+                foodDone: !Boolean(day.foodDone),
+              }))
+            }
+          />
+
+          {allChecked && !selectedDay.completed && !showSessionForm ? (
+            <View style={styles.confirmCard}>
+              <Text style={styles.sectionTitle}>Har du fullført {selectedDay.label}?</Text>
+              <View style={styles.confirmButtons}>
+                <Pressable
+                  style={styles.secondaryButton}
+                  onPress={() =>
+                    updateDay(selectedDay.id, (day) => ({
+                      ...day,
+                      trainingDone: false,
+                      waterDone: false,
+                      foodDone: false,
+                    }))
+                  }
+                >
+                  <Text style={styles.secondaryButtonText}>Nei</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.primaryButton}
+                  onPress={() => {
+                    if (isRestDay) {
+                      onCompleteDay(selectedDay.id, null);
+                      return;
+                    }
+                    setShowSessionForm(true);
+                  }}
+                >
+                  <Text style={styles.primaryButtonText}>Ja</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
+          {isRestDay && !selectedDay.completed ? (
+            <Text style={styles.bodyText}>Rest day: ingen vektforslag i dag.</Text>
+          ) : null}
+
+          {showSessionForm && !selectedDay.completed && !isRestDay ? (
+            <View style={styles.sessionCard}>
+              <Text style={styles.sectionTitle}>Logg økta</Text>
+              <Text style={styles.bodyText}>Mål nå: {repTarget}</Text>
+              {progressForExercise?.lastNote ? <Text style={styles.bodyText}>{progressForExercise.lastNote}</Text> : null}
+
+              <Text style={styles.inputLabel}>Øvelse</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.exerciseRow}>
+                {workout.exercises.map((item) => (
+                  <SelectCard
+                    key={item}
+                    label={item}
+                    compact
+                    selected={exercise === item}
+                    onPress={() => setExercise(item)}
+                  />
+                ))}
+              </ScrollView>
+
+              <Text style={styles.inputLabel}>Sett</Text>
+              <View style={styles.chipWrap}>
+                {[1, 2, 3, 4, 5, 6].map((count) => (
+                  <SelectCard
+                    key={String(count)}
+                    label={`${count}`}
+                    compact
+                    selected={setCount === count}
+                    onPress={() => setSetCount(count)}
+                  />
+                ))}
+              </View>
+
+              <InputField
+                label="Reps per sett"
+                value={repInput}
+                onChangeText={setRepInput}
+                placeholder="8-8-8"
+                keyboardType="number-pad"
+              />
+              <InputField
+                label="Kg"
+                value={weightInput}
+                onChangeText={setWeightInput}
+                placeholder="20"
+                keyboardType="decimal-pad"
+              />
+
+              <Pressable style={styles.primaryButton} onPress={handleSessionDone}>
+                <Text style={styles.primaryButtonText}>Ferdig</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
 
       {selectedDay ? (
         <DayDetails
@@ -507,15 +814,38 @@ function HomeScreen() {
   );
 }
 
-function ProfileScreen({ profile, onReset }) {
+function ProfileScreen({ profile, onReset, trainingMeta }) {
   return (
-    <View style={styles.centerScreen}>
+    <ScrollView style={styles.contentScreen} contentContainerStyle={styles.scrollContent}>
       <Text style={styles.title}>Meg</Text>
       <Text style={styles.subtitle}>{profile?.name || 'Bruker'}</Text>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Historikk</Text>
+        {trainingMeta.weekHistory.length === 0 ? (
+          <Text style={styles.bodyText}>Ingen fullførte uker enda.</Text>
+        ) : (
+          trainingMeta.weekHistory.map((week) => {
+            const logs = week.days.flatMap((day) => day.performance || []);
+            return (
+              <View key={week.id} style={styles.weekHistoryCard}>
+                <Text style={styles.weekHistoryTitle}>{week.label}</Text>
+                <Text style={styles.bodyText}>Logger: {logs.length}</Text>
+                {logs.slice(0, 2).map((entry, index) => (
+                  <Text key={`${week.id}-${index}`} style={styles.bodyText}>
+                    • {entry.exercise}: {entry.reps.join('-')} @ {entry.weightKg ?? '-'} kg
+                  </Text>
+                ))}
+              </View>
+            );
+          })
+        )}
+      </View>
+
       <Pressable style={styles.secondaryButton} onPress={onReset}>
         <Text style={styles.secondaryButtonText}>Nullstill registrering</Text>
       </Pressable>
-    </View>
+    </ScrollView>
   );
 }
 
@@ -541,14 +871,32 @@ function TabBar({ activeTab, onChange }) {
   );
 }
 
-function MainApp({ profile, planState, setPlanState, onReset }) {
+function MainApp({
+  profile,
+  planState,
+  setPlanState,
+  onReset,
+  exerciseProgress,
+  onCompleteDay,
+  weekNumber,
+  trainingMeta,
+}) {
   const [tab, setTab] = useState('plan');
 
   return (
     <View style={styles.mainWrap}>
       <View style={styles.mainContent}>
-        {tab === 'profile' ? <ProfileScreen profile={profile} onReset={onReset} /> : null}
-        {tab === 'plan' ? <PlanScreen profile={profile} planState={planState} setPlanState={setPlanState} /> : null}
+        {tab === 'profile' ? <ProfileScreen profile={profile} onReset={onReset} trainingMeta={trainingMeta} /> : null}
+        {tab === 'plan' ? (
+          <PlanScreen
+            profile={profile}
+            planState={planState}
+            setPlanState={setPlanState}
+            exerciseProgress={exerciseProgress}
+            onCompleteDay={onCompleteDay}
+            weekNumber={weekNumber}
+          />
+        ) : null}
         {tab === 'home' ? <HomeScreen /> : null}
       </View>
       <TabBar activeTab={tab} onChange={setTab} />
@@ -560,6 +908,11 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [profile, setProfile] = useState(null);
   const [planState, setPlanState] = useState([]);
+  const [trainingMeta, setTrainingMeta] = useState({
+    nextWeekNumber: 1,
+    weekHistory: [],
+    exerciseProgress: {},
+  });
 
   const transition = useRef(new Animated.Value(1)).current;
 
@@ -575,6 +928,10 @@ export default function App() {
           const storedPlan = planRaw ? JSON.parse(planRaw) : null;
           setPlanState(normalizePlanState(storedPlan, storedProfile.trainingSplit));
         }
+
+        const metaRaw = await AsyncStorage.getItem(STORAGE_KEYS.trainingMeta);
+        const storedMeta = metaRaw ? JSON.parse(metaRaw) : null;
+        setTrainingMeta(normalizeTrainingMeta(storedMeta));
       } catch (error) {
         console.log('Kunne ikke laste data', error);
       } finally {
@@ -603,6 +960,12 @@ export default function App() {
     });
   }, [planState, profile]);
 
+  useEffect(() => {
+    AsyncStorage.setItem(STORAGE_KEYS.trainingMeta, JSON.stringify(trainingMeta)).catch(() => {
+      console.log('Kunne ikke lagre treningsmetadata');
+    });
+  }, [trainingMeta]);
+
   const animateSwap = (next) => {
     Animated.sequence([
       Animated.timing(transition, { toValue: 0, duration: 130, useNativeDriver: true }),
@@ -617,11 +980,89 @@ export default function App() {
     });
   };
 
+  const handleCompleteDay = (dayId, payload) => {
+    const hasSession = Boolean(payload && payload.exercise);
+    const existingProgress = hasSession ? getProgressForExercise(trainingMeta.exerciseProgress, payload.exercise) : null;
+    const evaluation = hasSession
+      ? evaluateProgress(existingProgress.targetReps, payload.reps, payload.weightKg)
+      : { note: 'Rest day registrert.' };
+    const completedAt = new Date().toISOString();
+    const weekLabel = `Week ${trainingMeta.nextWeekNumber}`;
+
+    if (hasSession) {
+      setTrainingMeta((prev) => ({
+        ...prev,
+        exerciseProgress: {
+          ...prev.exerciseProgress,
+          [payload.exercise]: {
+            targetReps: evaluation.nextTarget,
+            suggestedWeight: evaluation.nextWeight,
+            lastWeight: payload.weightKg,
+            lastResult: payload.reps.join('-'),
+            lastNote: evaluation.note,
+            lastLoggedAt: completedAt,
+          },
+        },
+      }));
+    }
+
+    let completedWeekSnapshot = null;
+    setPlanState((prev) => {
+      const updated = prev.map((day) =>
+        day.id === dayId
+          ? {
+              ...day,
+              trainingDone: true,
+              waterDone: true,
+              foodDone: true,
+              completed: true,
+              performance: [
+                ...(Array.isArray(day.performance) ? day.performance : []),
+                ...(hasSession ? [{ ...payload, note: evaluation.note, completedAt }] : []),
+              ],
+            }
+          : day,
+      );
+
+      if (updated.every((day) => day.completed)) {
+        completedWeekSnapshot = updated;
+        return getTemplateForSplit(profile.trainingSplit);
+      }
+
+      return updated;
+    });
+
+    if (completedWeekSnapshot) {
+      setTrainingMeta((prev) => ({
+        ...prev,
+        weekHistory: [
+          {
+            id: `week-${prev.nextWeekNumber}`,
+            label: `Week ${prev.nextWeekNumber}`,
+            completedAt,
+            days: completedWeekSnapshot,
+          },
+          ...prev.weekHistory,
+        ],
+        nextWeekNumber: prev.nextWeekNumber + 1,
+      }));
+      Alert.alert('Uke fullført', `${weekLabel} er lagret under Meg.`);
+      return;
+    }
+
+    Alert.alert('Dag fullført', evaluation.note);
+  };
+
   const handleReset = async () => {
-    await AsyncStorage.multiRemove([STORAGE_KEYS.profile, STORAGE_KEYS.planState]);
+    await AsyncStorage.multiRemove([STORAGE_KEYS.profile, STORAGE_KEYS.planState, STORAGE_KEYS.trainingMeta]);
     animateSwap(() => {
       setProfile(null);
       setPlanState([]);
+      setTrainingMeta({
+        nextWeekNumber: 1,
+        weekHistory: [],
+        exerciseProgress: {},
+      });
     });
   };
 
@@ -641,7 +1082,16 @@ export default function App() {
         {!profile ? (
           <OnboardingScreen onComplete={handleOnboardingComplete} />
         ) : (
-          <MainApp profile={profile} planState={planState} setPlanState={setPlanState} onReset={handleReset} />
+          <MainApp
+            profile={profile}
+            planState={planState}
+            setPlanState={setPlanState}
+            onReset={handleReset}
+            exerciseProgress={trainingMeta.exerciseProgress}
+            onCompleteDay={handleCompleteDay}
+            weekNumber={trainingMeta.nextWeekNumber}
+            trainingMeta={trainingMeta}
+          />
         )}
       </Animated.View>
     </View>
@@ -664,7 +1114,7 @@ const styles = StyleSheet.create({
     height: 68,
     backgroundColor: COLORS.surface,
     borderTopWidth: 1,
-    borderTopColor: '#2A2A2A',
+    borderTopColor: COLORS.line,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
@@ -750,7 +1200,7 @@ const styles = StyleSheet.create({
     color: COLORS.text,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#2E2E2E',
+    borderColor: COLORS.line,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 15,
@@ -775,9 +1225,13 @@ const styles = StyleSheet.create({
   selectCard: {
     backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#2E2E2E',
+    borderColor: COLORS.line,
     borderRadius: 10,
     padding: 12,
+  },
+  selectCardCompact: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
   },
   selectCardActive: {
     borderColor: COLORS.primary,
@@ -806,7 +1260,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   primaryButtonText: {
-    color: '#1A1A1A',
+    color: COLORS.bg,
     fontWeight: '700',
   },
   secondaryButton: {
@@ -816,6 +1270,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: COLORS.line,
   },
   secondaryButtonText: {
     color: COLORS.text,
@@ -827,10 +1283,37 @@ const styles = StyleSheet.create({
   card: {
     backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#2E2E2E',
+    borderColor: COLORS.line,
     borderRadius: 12,
     padding: 12,
     marginBottom: 12,
+  },
+  confirmCard: {
+    marginTop: 10,
+    backgroundColor: COLORS.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    padding: 10,
+  },
+  confirmButtons: {
+    marginTop: 8,
+    flexDirection: 'row',
+    gap: 10,
+  },
+  sessionCard: {
+    marginTop: 10,
+    backgroundColor: COLORS.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    padding: 10,
+  },
+  exerciseRow: {
+    marginBottom: 6,
+  },
+  disabledText: {
+    opacity: 0.6,
   },
   checkpointRow: {
     flexDirection: 'row',
@@ -849,14 +1332,22 @@ const styles = StyleSheet.create({
     width: 130,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#2E2E2E',
-    borderRadius: 10,
-    padding: 10,
+    borderColor: COLORS.line,
+    borderRadius: 12,
+    padding: 12,
     marginRight: 8,
   },
   dayCardActive: {
     borderColor: COLORS.primary,
-    backgroundColor: '#2A1F1B',
+  },
+  dayCardCompleted: {
+    borderColor: COLORS.success,
+    backgroundColor: '#15392B',
+  },
+  dayCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
   dayCardLabel: {
     color: COLORS.text,
@@ -867,12 +1358,35 @@ const styles = StyleSheet.create({
     color: COLORS.muted,
     fontSize: 12,
   },
+  dayIndicatorWrap: {
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+  },
+  dayIndicator: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    backgroundColor: COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dayIndicatorActive: {
+    borderColor: COLORS.primary,
+    backgroundColor: COLORS.primary,
+  },
+  dayIndicatorComplete: {
+    borderColor: COLORS.success,
+    backgroundColor: COLORS.success,
+  },
   detailsCard: {
     marginTop: 14,
     marginBottom: 18,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#2E2E2E',
+    borderColor: COLORS.line,
     borderRadius: 12,
     padding: 12,
   },
@@ -897,7 +1411,20 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   smallButtonText: {
-    color: '#1A1A1A',
+    color: COLORS.bg,
+    fontWeight: '800',
+  },
+  weekHistoryCard: {
+    marginTop: 8,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    borderRadius: 10,
+    padding: 10,
+  },
+  weekHistoryTitle: {
+    color: COLORS.text,
     fontWeight: '700',
+    marginBottom: 6,
   },
 });
